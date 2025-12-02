@@ -18,6 +18,8 @@ from .models import bus_arrival_past
 # ------------------------------------
 # 1. DB에서 로딩 & 기본 전처리
 # ------------------------------------
+from .models import bus_arrival_past
+
 def load_from_db() -> pd.DataFrame:
     qs = bus_arrival_past.objects.values(
         "routeid",
@@ -29,19 +31,16 @@ def load_from_db() -> pd.DataFrame:
     if df.empty:
         raise ValueError("bus_arrival_past 테이블에 데이터가 없습니다.")
 
-    # 타입 변환
-    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    # ✅ 문자열 → 숫자/시간 변환
+    df["routeid"] = pd.to_numeric(df["routeid"], errors="coerce")
     df["remainseatcnt1"] = pd.to_numeric(df["remainseatcnt1"], errors="coerce")
     df["station_num"] = pd.to_numeric(df["station_num"], errors="coerce")
-    df["routeid"] = pd.to_numeric(df["routeid"], errors="coerce")
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
 
-    # 이상치/결측 제거
-    df = df.dropna(subset=["remainseatcnt1", "station_num", "routeid"])
+    df = df.dropna(subset=["routeid", "remainseatcnt1", "station_num", "timestamp"])
 
-    # 날짜/시간 파생
     df["service_date"] = df["timestamp"].dt.date
     df["time_min"] = df["timestamp"].dt.hour * 60 + df["timestamp"].dt.minute
-
     return df
 
 

@@ -4,6 +4,7 @@ from django.views.decorators.http import require_GET
 from django.views.decorators.csrf import csrf_exempt
 import pandas as pd
 from .models import bus_arrival_past
+from userdata.models import Favorite, SavedRoute
 from django.contrib.auth.decorators import user_passes_test
 
 try:
@@ -17,10 +18,13 @@ except ImportError:
     def predict_remaining_seats(routeid_int, select_time_int):
         return []
 
-@user_passes_test(lambda u: u.is_superuser)
+from .ml_train import train_model_and_save
+from .ml_predict import predict_remaining_seats
+
+@csrf_exempt
 def run_training(request):
     try:
-        rmse = train_model_and_save()  # 모델 학습
+        rmse = train_model_and_save()
         return JsonResponse({"ok": True, "rmse": rmse})
     except Exception as e:
         return JsonResponse({"ok": False, "error": str(e)}, status=500)
@@ -29,34 +33,12 @@ def predict_seat(request):
     routeid = request.GET.get("routeid")
     select_time = request.GET.get("select_time")
 
-    if not routeid or not select_time:
-        return JsonResponse(
-            {"error": "routeid, select_time 파라미터가 필요합니다."},
-            status=400,
-        )
+    ...
+    routeid_int = int(routeid)
+    select_time_int = int(select_time)  # ← slot_index 로 사용
 
-    try:
-        routeid_int = int(routeid)
-        select_time_int = int(select_time)
-    except ValueError:
-        return JsonResponse(
-            {"error": "routeid와 select_time은 정수여야 합니다."},
-            status=400,
-        )
+    predictions = predict_remaining_seats(routeid_int, select_time_int)
 
-    try:
-        predictions = predict_remaining_seats(routeid_int, select_time_int)
-    except Exception as e:
-        import traceback
-        print('error during prediction')
-        print(traceback.format_exc())
-        return JsonResponse(
-            {"error": f"prediction error: {e}"},
-            status=500,
-        )
-
-    # 프론트엔드 타입 정의와 일치하도록 응답 형식 조정
-    # PredictSeatResponse: { routeid, select_time, predictions, error? }
     return JsonResponse(
         {
             "routeid": routeid_int,
@@ -68,15 +50,21 @@ def predict_seat(request):
 
 
 
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET
+from django.http import JsonResponse
+from django.db.models import Max
+
+from .models import bus_arrival_past
+
+
 @csrf_exempt
 @require_GET
 def bus_realtime(request):
     """
-    버스 노선별 실시간 버스 위치 조회
+    버스 노선별 실시간 버스 위치 조회 (임시 버전)
     - 쿼리 파라미터: routeid, service_date, time_slot
-    - 반환: 해당 노선의 현재 버스 위치 정보 (vehid1, stationid, station_num 등)
-    - 잔여좌석 정보는 예측 모델에서 따로 받으므로 여기서는 제외
-    - routeid에 따라 현재 버스의 위치를 실시간 API에서 받아서 반환
+    - 반환: 해당 노선의 각 정류장별 '가장 최근' 기록 1개씩
     """
     routeid = request.GET.get('routeid')
     service_date = request.GET.get('service_date')
@@ -88,71 +76,67 @@ def bus_realtime(request):
             status=400,
         )
 
+    # 정수로 한 번 검증만 하고, 실제 DB 조회는 문자열로
     try:
-        # routeid를 정수로 변환
-        try:
-            routeid_int = int(routeid)
-        except ValueError:
-            return JsonResponse(
-                {"error": "routeid는 정수여야 합니다."},
-                status=400,
-            )
+        routeid_int = int(routeid)
+    except ValueError:
+        return JsonResponse(
+            {"error": "routeid는 정수여야 합니다."},
+            status=400,
+        )
 
-        # routeid에 따라 실시간 버스 위치 데이터 조회
-        # 현재 버스의 위치를 실시간 API에서 받아서 반환
-        # TODO: 실제 실시간 버스 위치 API를 호출하여 현재 버스 위치를 가져와야 함
-        # 현재는 과거 데이터에서 최신 데이터를 조회하는 방식 (실시간 API 연동 필요)
-        from django.db.models import Max
-
-        # routeid로 필터링하여 최근 데이터 조회
-        # 각 station_num별로 가장 최근 timestamp를 가진 데이터만 가져오기
-        # (실제 실시간 API에서는 현재 버스 위치를 직접 받아옴)
+    try:
+        # 1) 해당 노선의 각 station_num 별로 가장 최근 timestamp 찾기
         latest_records = (
             bus_arrival_past.objects
-            .filter(routeid=routeid_int)
+            .filter(routeid=str(routeid_int))  # 모델이 CharField라 문자열 비교
             .values('station_num')
             .annotate(latest_timestamp=Max('timestamp'))
         )
 
-        # 각 정류장의 최신 데이터 조회 (실시간 API 연동 시 이 부분 수정 필요)
         data = []
+
+        # 2) 각 정류장마다 그 최신 timestamp의 행 데이터를 하나씩 가져오기
         for record in latest_records:
             station_num = record['station_num']
             latest_timestamp = record['latest_timestamp']
 
-            # 해당 정류장의 최신 데이터 가져오기
             latest_data = (
                 bus_arrival_past.objects
                 .filter(
-                    routeid=routeid_int,
+                    routeid=str(routeid_int),
                     station_num=station_num,
-                    timestamp=latest_timestamp
+                    timestamp=latest_timestamp,
                 )
+                .values('station_num')  # 🚨 여기서 vehid1 안 씀!
                 .first()
             )
 
-            if latest_data:
-                # 실시간 API에서 받은 현재 버스 위치 정보만 반환
-                # vehid1: 버스 ID (현재 버스 위치 표시용)
-                # stationid: 정류장 ID (정류장 매핑용)
-                # 잔여좌석 정보는 예측 모델에서 따로 받으므로 제외
-                data.append({
-                    "service_date": service_date,
-                    "arrival_time": service_date,  # 실제 arrival_time이 없으므로 service_date 사용
-                    "vehid1": str(latest_data.vehid1),  # 버스 ID (현재 버스 위치 표시용)
-                    "station_num": str(latest_data.station_num),  # 정류장 번호
-                    "routeid": str(routeid_int),  # 노선 ID
-                    "routename": str(routeid_int),  # routename은 별도 조회 필요 시 수정
-                    "stationid": f"234{latest_data.station_num:06d}",  # stationid 생성 (실제 DB에 있으면 수정 필요)
-                    "crowded_level": 1,  # 기본값 (실제 데이터가 있으면 수정 필요)
-                })
+            if not latest_data:
+                continue
+
+            # DB에 vehid1 컬럼이 없으니까, 임시로 가짜 ID 만들어서 내려줌
+            fake_vehid = f"{routeid_int}-{station_num}"
+
+            data.append({
+                "service_date": service_date,
+                "arrival_time": service_date,  # 실제 도착시간 없어서 임시
+                "vehid1": fake_vehid,          # <- 가짜 버스 ID
+                "station_num": str(latest_data["station_num"]),
+                "routeid": str(routeid_int),
+                "routename": str(routeid_int),
+                "stationid": f"234{int(latest_data['station_num']):06d}",
+                "crowded_level": 1,  # TODO: 나중에 진짜 혼잡도로 교체
+            })
 
         return JsonResponse(data, status=200, safe=False)
+
     except Exception as e:
         return JsonResponse(
             {"error": f"서버 오류: {str(e)}"},
             status=500,
         )
+
 
 
 @csrf_exempt
